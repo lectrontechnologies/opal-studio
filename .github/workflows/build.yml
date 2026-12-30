@@ -6,6 +6,10 @@ on:
         description: "Gravar o código no repositório"
         type: boolean
         default: false
+      sobrescrever:
+        description: "Substituir o Main.cpp pelo deste build.yml"
+        type: boolean
+        default: false
 permissions:
   contents: write
 jobs:
@@ -42,112 +46,175 @@ jobs:
            <MODULES>{used}</MODULES>
           </JUCERPROJECT>''')
           FIM_PY
-          [ -f Source/Main.cpp ] || cat > Source/Main.cpp <<'FIM_CPP'
+          if ${{ inputs.sobrescrever == true }} || [ ! -f Source/Main.cpp ]; then
+          cat > Source/Main.cpp <<'FIM_CPP'
           #include <JuceHeader.h>
           namespace te = tracktion;
           using namespace juce;
 
-          // Faixas 0-3: timeline. Faixas 4-7: clips (sessao). 120 BPM, compasso = 2 s.
           struct Daw : Component, Timer
           {
               te::Engine engine { "MiniDAW" };
               std::unique_ptr<te::Edit> edit = te::Edit::createSingleTrackEdit (engine);
-              bool session = true;
-              bool used[4][8] = {};
-              int active[4] = { -1, -1, -1, -1 };
+              AudioFormatManager formats;
+              AudioThumbnailCache cache { 32 };
+              std::map<String, std::unique_ptr<AudioThumbnail>> thumbs;
+              std::unique_ptr<FileChooser> chooser;
+              te::Clip::Ptr selected;
+              int track = 0, count = 0;
+              double scroll = 0, dragScroll = 0, dragStart = 0;
+              bool dragging = false;
+              static constexpr int top = 48, ruler = 28, side = 100;
+              static constexpr double view = 16.0;
 
               Daw()
               {
-                  edit->ensureNumberOfAudioTracks (8);
-                  for (auto* t : te::getAudioTracks (*edit))
-                      if (auto p = edit->getPluginCache().createNewPlugin (te::FourOscPlugin::xmlTypeName, {}))
-                          t->pluginList.insertPlugin (p, 0, nullptr);
-                  setMode (true);
+                  formats.registerBasicFormats();
+                  edit->ensureNumberOfAudioTracks (4);
+                  edit->getTransport().looping = false;
                   setSize (800, 400);
                   startTimerHz (30);
               }
-              static te::TimeRange bars (int from, int n)
+              float laneH() const     { return (getHeight() - top - ruler) / 4.0f; }
+              double laneW() const    { return getWidth() - side; }
+              double timeAt (float x) { return jmax (0.0, scroll + x / laneW() * view); }
+              float xOf (double t)    { return (float) ((t - scroll) / view * laneW()); }
+              double now()            { return edit->getTransport().getPosition().inSeconds(); }
+
+              void importAudio()
               {
-                  return { te::TimePosition::fromSeconds (from * 2.0), te::TimePosition::fromSeconds ((from + n) * 2.0) };
-              }
-              void addClip (int track, int bar, int variation)
-              {
-                  if (auto clip = te::getAudioTracks (*edit)[track]->insertMIDIClip (bars (bar, 1), nullptr))
-                      for (int i = 0; i < 4; ++i)
-                          clip->getSequence().addNote (36 + (track % 4) * 12 + (i * (variation + 2)) % 12,
-                              te::BeatPosition::fromBeats (bar * 0.0 + i), te::BeatDuration::fromBeats (0.5), 100, 0, nullptr);
-              }
-              void setMode (bool s)
-              {
-                  session = s;
-                  auto& tr = edit->getTransport();
-                  tr.stop (false, false);
-                  auto tracks = te::getAudioTracks (*edit);
-                  for (int i = 0; i < 8; ++i) tracks[i]->setMute ((i >= 4) != s);
-                  tr.setLoopRange (bars (0, s ? 1 : 8));
-                  tr.looping = true;
-                  tr.setPosition (te::TimePosition());
-                  repaint();
+                  chooser = std::make_unique<FileChooser> ("Escolha um audio", File(), "*.wav;*.ogg;*.flac;*.aif");
+                  chooser->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles,
+                      [this] (const FileChooser& fc)
+                      {
+                          auto in = fc.getURLResult().createInputStream (URL::InputStreamOptions (URL::ParameterHandling::inAddress));
+                          if (in == nullptr) return;
+                          auto dir = File::getSpecialLocation (File::userApplicationDataDirectory);
+                          auto tmp = dir.getNonexistentChildFile ("import", ".tmp");
+                          { FileOutputStream out (tmp); out.writeFromInputStream (*in, -1); }
+                          String ext;
+                          double len = 0;
+                          if (std::unique_ptr<AudioFormatReader> r { formats.createReaderFor (std::make_unique<FileInputStream> (tmp)) })
+                          {
+                              len = r->lengthInSamples / r->sampleRate;
+                              auto f = r->getFormatName();
+                              ext = f.startsWith ("WAV") ? ".wav" : f.startsWith ("Ogg") ? ".ogg" : f.startsWith ("FLAC") ? ".flac" : ".aiff";
+                          }
+                          if (len <= 0) { tmp.deleteFile(); return; }
+                          auto file = dir.getNonexistentChildFile ("audio", ext);
+                          tmp.moveFileTo (file);
+                          te::TimeRange range { te::TimePosition::fromSeconds (now()), te::TimeDuration::fromSeconds (len) };
+                          te::getAudioTracks (*edit)[track]->insertWaveClip ("Audio " + String (++count), file, { range, {} }, false);
+                          repaint();
+                      });
               }
               void mouseDown (const MouseEvent& e) override
               {
+                  dragging = false;
+                  dragScroll = scroll;
                   auto& tr = edit->getTransport();
-                  if (e.y < 48)
+                  if (e.y < top)
                   {
-                      int b = e.x * 3 / getWidth();
+                      int b = e.x * 4 / getWidth();
                       if (b == 0) { if (tr.isPlaying()) tr.stop (false, false); else tr.play (false); }
-                      else setMode (b == 1);
-                      repaint();
+                      else if (b == 1) importAudio();
+                      else if (b == 2 && selected != nullptr)
+                      {
+                          auto r = selected->getPosition().time;
+                          auto p = tr.getPosition();
+                          if (p > r.getStart() && p < r.getEnd())
+                              if (auto* ct = dynamic_cast<te::ClipTrack*> (selected->getTrack()))
+                                  ct->splitClip (*selected, p);
+                      }
+                      else if (b == 3 && selected != nullptr) { selected->removeFromParent(); selected = nullptr; }
                       return;
                   }
-                  int row = jlimit (0, 3, (e.y - 48) * 4 / (getHeight() - 48));
-                  int cols = session ? 4 : 8;
-                  if (e.x < 100) return;
-                  int col = jlimit (0, cols - 1, (e.x - 100) * cols / (getWidth() - 100));
-                  if (session)
+                  if (e.x >= laneW()) { if (e.y >= top + ruler) track = jlimit (0, 3, (int) ((e.y - top - ruler) / laneH())); return; }
+                  if (e.y < top + ruler) { tr.setPosition (te::TimePosition::fromSeconds (timeAt ((float) e.x))); return; }
+                  track = jlimit (0, 3, (int) ((e.y - top - ruler) / laneH()));
+                  selected = nullptr;
+                  for (auto* c : te::getAudioTracks (*edit)[track]->getClips())
                   {
-                      auto clips = te::getAudioTracks (*edit)[row + 4]->getClips();
-                      for (auto* c : clips) c->removeFromParent();
-                      active[row] = active[row] == col ? -1 : col;
-                      if (active[row] >= 0) addClip (row + 4, 0, col);
+                      auto r = c->getPosition().time;
+                      auto t = timeAt ((float) e.x);
+                      if (t >= r.getStart().inSeconds() && t < r.getEnd().inSeconds())
+                      {
+                          selected = c;
+                          dragStart = r.getStart().inSeconds();
+                      }
                   }
-                  else if (! used[row][col]) { used[row][col] = true; addClip (row, col, row); }
-                  repaint();
+              }
+              void mouseDrag (const MouseEvent& e) override
+              {
+                  if (e.getMouseDownY() < top + ruler || e.getMouseDownX() >= laneW() || e.getDistanceFromDragStart() < 8) return;
+                  dragging = true;
+                  double delta = e.getDistanceFromDragStartX() / laneW() * view;
+                  if (selected != nullptr)
+                      selected->setStart (te::TimePosition::fromSeconds (jmax (0.0, dragStart + delta)), false, true);
+                  else
+                      scroll = jmax (0.0, dragScroll - delta);
               }
               void paint (Graphics& g) override
               {
-                  g.fillAll (Colour (0xff1c1d21));
-                  const Colour colours[] = { Colour (0xff4cc38a), Colour (0xff4a9df0), Colour (0xffe5a53c), Colour (0xffc678dd) };
-                  const String names[] = { "Baixo", "Teclas", "Synth", "Lead" };
-                  const String menu[] = { edit->getTransport().isPlaying() ? "Parar" : "Tocar", "Clips", "Timeline" };
-                  g.setFont (16.0f);
-                  for (int i = 0; i < 3; ++i)
+                  g.fillAll (Colour (0xff3a3a3a));
+                  const String menu[] = { edit->getTransport().isPlaying() ? "Parar" : "Tocar", "+ Audio", "Cortar", "Apagar" };
+                  const Colour colours[] = { Colour (0xff1feaff), Colour (0xff94a6ff), Colour (0xffffa529), Colour (0xfffff034) };
+                  g.setFont (14.0f);
+                  for (int i = 0; i < 4; ++i)
                   {
-                      Rectangle<int> r (i * getWidth() / 3, 0, getWidth() / 3, 48);
-                      g.setColour (Colour ((i == 1 && session) || (i == 2 && ! session) ? 0xff44474f : 0xff2b2d33));
+                      Rectangle<int> r (i * getWidth() / 4, 0, getWidth() / 4, top);
+                      g.setColour (Colour (0xff222222));
                       g.fillRect (r.reduced (3));
                       g.setColour (Colours::white);
                       g.drawText (menu[i], r, Justification::centred);
                   }
-                  int cols = session ? 4 : 8;
-                  float h = (getHeight() - 48) / 4.0f, w = (getWidth() - 100) / (float) cols;
-                  for (int row = 0; row < 4; ++row)
+                  for (int bar = (int) (scroll / 2); bar * 2.0 < scroll + view; ++bar)
                   {
-                      g.setColour (colours[row]);
-                      g.drawText (names[row], Rectangle<float> (0, 48 + row * h, 100, h), Justification::centred);
-                      for (int c = 0; c < cols; ++c)
+                      float x = xOf (bar * 2.0);
+                      if (x < 0 || x >= laneW()) continue;
+                      g.setColour (Colours::grey);
+                      g.drawVerticalLine ((int) x, (float) top, (float) getHeight());
+                      g.drawText (String (bar + 1), (int) x + 3, top, 40, ruler, Justification::centredLeft);
+                  }
+                  auto tracks = te::getAudioTracks (*edit);
+                  for (int i = 0; i < 4; ++i)
+                  {
+                      float y = top + ruler + i * laneH();
                       {
-                          bool on = session ? active[row] == c : used[row][c];
-                          g.setColour (on ? colours[row] : Colour (0xff292b30));
-                          g.fillRoundedRectangle (Rectangle<float> (100 + c * w, 48 + row * h, w, h).reduced (2), 5);
+                          Graphics::ScopedSaveState state (g);
+                          g.reduceClipRegion (0, (int) y, (int) laneW(), (int) laneH());
+                          for (auto* c : tracks[i]->getClips())
+                          {
+                              auto pos = c->getPosition();
+                              auto start = pos.time.getStart().inSeconds(), len = pos.time.getLength().inSeconds();
+                              Rectangle<float> r (xOf (start), y + 1, (float) (len / view * laneW()), laneH() - 2);
+                              g.setColour (colours[i]);
+                              g.fillRect (r);
+                              g.setColour (c == selected.get() ? Colours::white : Colours::black);
+                              g.drawRect (r, c == selected.get() ? 3.0f : 1.0f);
+                              g.setColour (Colours::black);
+                              g.drawText (c->getName(), r.withHeight (18).reduced (4, 0), Justification::centredLeft);
+                              auto file = c->getSourceFileReference().getFile();
+                              auto& th = thumbs[file.getFullPathName()];
+                              if (th == nullptr)
+                              {
+                                  th = std::make_unique<AudioThumbnail> (256, formats, cache);
+                                  th->setSource (new FileInputSource (file));
+                              }
+                              auto offset = pos.offset.inSeconds();
+                              th->drawChannels (g, r.withTrimmedTop (18).toNearestInt(), offset, offset + len, 1.0f);
+                          }
                       }
+                      g.setColour (Colours::black);
+                      g.drawHorizontalLine ((int) y, 0.0f, (float) getWidth());
+                      g.setColour (colours[i].withAlpha (i == track ? 1.0f : 0.5f));
+                      g.fillRect (Rectangle<float> ((float) laneW(), y + 1, (float) side, laneH() - 2));
+                      g.setColour (Colours::black);
+                      g.drawText (String (i + 1) + " Audio", Rectangle<float> ((float) laneW(), y, (float) side, laneH()), Justification::centred);
                   }
-                  if (! session)
-                  {
-                      auto pos = edit->getTransport().getPosition().inSeconds();
-                      g.setColour (Colours::white);
-                      g.fillRect (100 + (float) (pos / 16.0) * (getWidth() - 100), 48.0f, 2.0f, getHeight() - 48.0f);
-                  }
+                  float px = xOf (now());
+                  g.setColour (Colours::white);
+                  if (px >= 0 && px < laneW()) g.fillRect (px, (float) top, 2.0f, (float) (getHeight() - top));
               }
               void timerCallback() override { repaint(); }
           };
@@ -171,6 +238,7 @@ jobs:
           };
           START_JUCE_APPLICATION (App)
           FIM_CPP
+          fi
 
       - name: Salvar código no repositório
         if: inputs.descompactar
