@@ -1,0 +1,211 @@
+name: MiniDAW APK
+on:
+  workflow_dispatch:
+    inputs:
+      descompactar:
+        description: "Gravar o código no repositório"
+        type: boolean
+        default: false
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Descompactar (não sobrescreve o que já existe)
+        run: |
+          mkdir -p Source
+          [ -f make_jucer.py ] || cat > make_jucer.py <<'FIM_PY'
+          import os
+          mods = ("juce_audio_basics juce_audio_devices juce_audio_formats juce_audio_processors "
+                  "juce_audio_utils juce_core juce_data_structures juce_dsp juce_events juce_graphics "
+                  "juce_gui_basics juce_gui_extra juce_osc tracktion_core tracktion_engine tracktion_graph").split()
+          if os.path.isdir("te/modules/juce/modules/juce_audio_processors_headless"):
+              mods.append("juce_audio_processors_headless")
+          path = lambda m: "te/modules" if m.startswith("tracktion") else "te/modules/juce/modules"
+          paths = "".join(f'<MODULEPATH id="{m}" path="{path(m)}"/>' for m in mods)
+          used = "".join(f'<MODULE id="{m}" showAllCode="1"/>' for m in mods)
+          open("MiniDAW.jucer", "w").write(f'''<?xml version="1.0" encoding="UTF-8"?>
+          <JUCERPROJECT id="mdaw01" name="MiniDAW" projectType="guiapp" jucerFormatVersion="1"
+            bundleIdentifier="com.minidaw.app" version="0.1.0" cppLanguageStandard="20">
+           <MAINGROUP id="grp001" name="MiniDAW">
+            <FILE id="main01" name="Main.cpp" compile="1" resource="0" file="Source/Main.cpp"/>
+           </MAINGROUP>
+           <EXPORTFORMATS>
+            <ANDROIDSTUDIO targetFolder="Builds/Android" androidMinimumSDK="28" androidScreenOrientation="landscape">
+             <CONFIGURATIONS><CONFIGURATION name="Debug" isDebug="1"/></CONFIGURATIONS>
+             <MODULEPATHS>{paths}</MODULEPATHS>
+            </ANDROIDSTUDIO>
+           </EXPORTFORMATS>
+           <MODULES>{used}</MODULES>
+          </JUCERPROJECT>''')
+          FIM_PY
+          [ -f Source/Main.cpp ] || cat > Source/Main.cpp <<'FIM_CPP'
+          #include <JuceHeader.h>
+          namespace te = tracktion;
+          using namespace juce;
+
+          // Faixas 0-3: timeline. Faixas 4-7: clips (sessao). 120 BPM, compasso = 2 s.
+          struct Daw : Component, Timer
+          {
+              te::Engine engine { "MiniDAW" };
+              std::unique_ptr<te::Edit> edit = te::Edit::createSingleTrackEdit (engine);
+              bool session = true;
+              bool used[4][8] = {};
+              int active[4] = { -1, -1, -1, -1 };
+
+              Daw()
+              {
+                  edit->ensureNumberOfAudioTracks (8);
+                  for (auto* t : te::getAudioTracks (*edit))
+                      if (auto p = edit->getPluginCache().createNewPlugin (te::FourOscPlugin::xmlTypeName, {}))
+                          t->pluginList.insertPlugin (p, 0, nullptr);
+                  setMode (true);
+                  setSize (800, 400);
+                  startTimerHz (30);
+              }
+              static te::TimeRange bars (int from, int n)
+              {
+                  return { te::TimePosition::fromSeconds (from * 2.0), te::TimePosition::fromSeconds ((from + n) * 2.0) };
+              }
+              void addClip (int track, int bar, int variation)
+              {
+                  if (auto clip = te::getAudioTracks (*edit)[track]->insertMIDIClip (bars (bar, 1), nullptr))
+                      for (int i = 0; i < 4; ++i)
+                          clip->getSequence().addNote (36 + (track % 4) * 12 + (i * (variation + 2)) % 12,
+                              te::BeatPosition::fromBeats (bar * 0.0 + i), te::BeatDuration::fromBeats (0.5), 100, 0, nullptr);
+              }
+              void setMode (bool s)
+              {
+                  session = s;
+                  auto& tr = edit->getTransport();
+                  tr.stop (false, false);
+                  auto tracks = te::getAudioTracks (*edit);
+                  for (int i = 0; i < 8; ++i) tracks[i]->setMute ((i >= 4) != s);
+                  tr.setLoopRange (bars (0, s ? 1 : 8));
+                  tr.looping = true;
+                  tr.setPosition (te::TimePosition());
+                  repaint();
+              }
+              void mouseDown (const MouseEvent& e) override
+              {
+                  auto& tr = edit->getTransport();
+                  if (e.y < 48)
+                  {
+                      int b = e.x * 3 / getWidth();
+                      if (b == 0) { if (tr.isPlaying()) tr.stop (false, false); else tr.play (false); }
+                      else setMode (b == 1);
+                      repaint();
+                      return;
+                  }
+                  int row = jlimit (0, 3, (e.y - 48) * 4 / (getHeight() - 48));
+                  int cols = session ? 4 : 8;
+                  if (e.x < 100) return;
+                  int col = jlimit (0, cols - 1, (e.x - 100) * cols / (getWidth() - 100));
+                  if (session)
+                  {
+                      auto clips = te::getAudioTracks (*edit)[row + 4]->getClips();
+                      for (auto* c : clips) c->removeFromParent();
+                      active[row] = active[row] == col ? -1 : col;
+                      if (active[row] >= 0) addClip (row + 4, 0, col);
+                  }
+                  else if (! used[row][col]) { used[row][col] = true; addClip (row, col, row); }
+                  repaint();
+              }
+              void paint (Graphics& g) override
+              {
+                  g.fillAll (Colour (0xff1c1d21));
+                  const Colour colours[] = { Colour (0xff4cc38a), Colour (0xff4a9df0), Colour (0xffe5a53c), Colour (0xffc678dd) };
+                  const String names[] = { "Baixo", "Teclas", "Synth", "Lead" };
+                  const String menu[] = { edit->getTransport().isPlaying() ? "Parar" : "Tocar", "Clips", "Timeline" };
+                  g.setFont (16.0f);
+                  for (int i = 0; i < 3; ++i)
+                  {
+                      Rectangle<int> r (i * getWidth() / 3, 0, getWidth() / 3, 48);
+                      g.setColour (Colour ((i == 1 && session) || (i == 2 && ! session) ? 0xff44474f : 0xff2b2d33));
+                      g.fillRect (r.reduced (3));
+                      g.setColour (Colours::white);
+                      g.drawText (menu[i], r, Justification::centred);
+                  }
+                  int cols = session ? 4 : 8;
+                  float h = (getHeight() - 48) / 4.0f, w = (getWidth() - 100) / (float) cols;
+                  for (int row = 0; row < 4; ++row)
+                  {
+                      g.setColour (colours[row]);
+                      g.drawText (names[row], Rectangle<float> (0, 48 + row * h, 100, h), Justification::centred);
+                      for (int c = 0; c < cols; ++c)
+                      {
+                          bool on = session ? active[row] == c : used[row][c];
+                          g.setColour (on ? colours[row] : Colour (0xff292b30));
+                          g.fillRoundedRectangle (Rectangle<float> (100 + c * w, 48 + row * h, w, h).reduced (2), 5);
+                      }
+                  }
+                  if (! session)
+                  {
+                      auto pos = edit->getTransport().getPosition().inSeconds();
+                      g.setColour (Colours::white);
+                      g.fillRect (100 + (float) (pos / 16.0) * (getWidth() - 100), 48.0f, 2.0f, getHeight() - 48.0f);
+                  }
+              }
+              void timerCallback() override { repaint(); }
+          };
+
+          struct App : JUCEApplication
+          {
+              struct Window : DocumentWindow
+              {
+                  Window() : DocumentWindow ("MiniDAW", Colours::black, 0)
+                  {
+                      setContentOwned (new Daw(), true);
+                      setFullScreen (true);
+                      setVisible (true);
+                  }
+              };
+              std::unique_ptr<Window> window;
+              const String getApplicationName() override { return "MiniDAW"; }
+              const String getApplicationVersion() override { return "0.1"; }
+              void initialise (const String&) override { window = std::make_unique<Window>(); }
+              void shutdown() override { window = nullptr; }
+          };
+          START_JUCE_APPLICATION (App)
+          FIM_CPP
+
+      - name: Salvar código no repositório
+        if: inputs.descompactar
+        run: |
+          git config user.name github-actions
+          git config user.email github-actions@users.noreply.github.com
+          git add Source make_jucer.py
+          git diff --cached --quiet || (git commit -m "Descompacta o código" && git push)
+
+      - name: Baixar Tracktion Engine e JUCE
+        run: git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/Tracktion/tracktion_engine.git te
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Gerar projeto Android
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb libasound2-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxext-dev libfreetype-dev libfontconfig1-dev libcurl4-openssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev libgl1-mesa-dev
+          cmake -S te/modules/juce -B jb -DJUCE_BUILD_EXTRAS=ON -DCMAKE_BUILD_TYPE=Release
+          cmake --build jb --target Projucer -j4
+          python3 make_jucer.py
+          xvfb-run -a "$(find jb -type f -name Projucer -executable | head -1)" --resave MiniDAW.jucer
+          echo "GRADLE_V=$(grep -oP 'gradle-\K[0-9.]+(?=-)' Builds/Android/gradle/wrapper/gradle-wrapper.properties)" >> "$GITHUB_ENV"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_V }}
+
+      - name: Compilar APK
+        run: gradle -p Builds/Android assembleDebug --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MiniDAW-apk
+          path: Builds/Android/**/*.apk
