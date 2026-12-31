@@ -225,9 +225,11 @@ jobs:
               {
                   Window() : DocumentWindow ("MiniDAW", Colours::black, 0)
                   {
+                      setUsingNativeTitleBar (true);
                       setContentOwned (new Daw(), true);
                       setFullScreen (true);
                       setVisible (true);
+                      Desktop::getInstance().setKioskModeComponent (this, false);
                   }
               };
               std::unique_ptr<Window> window;
