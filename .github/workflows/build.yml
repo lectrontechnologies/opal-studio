@@ -54,33 +54,49 @@ jobs:
 
           struct Daw : Component, Timer
           {
+              struct Line : Component { void paint (Graphics& g) override { g.fillAll (Colours::white); } };
+
               te::Engine engine { "MiniDAW" };
               std::unique_ptr<te::Edit> edit = te::Edit::createSingleTrackEdit (engine);
               AudioFormatManager formats;
-              AudioThumbnailCache cache { 32 };
-              std::map<String, std::unique_ptr<AudioThumbnail>> thumbs;
+              std::map<String, std::vector<float>> peaks;
               std::unique_ptr<FileChooser> chooser;
               te::Clip::Ptr selected;
-              int track = 0, count = 0;
-              double scroll = 0, dragScroll = 0, dragStart = 0;
-              bool dragging = false;
-              static constexpr int top = 48, ruler = 28, side = 100;
-              static constexpr double view = 16.0;
+              Line head;
+              int track = -1, count = 0;
+              double scrollX = 0, view = 16, downScroll = 0, downView = 16, downStart = 0;
+              float scrollY = 0, downY = 0;
+              static constexpr int top = 40, ruler = 26, side = 150, lane = 68, rate = 500;
 
               Daw()
               {
                   formats.registerBasicFormats();
-                  edit->ensureNumberOfAudioTracks (4);
+                  for (auto* t : te::getAudioTracks (*edit)) edit->deleteTrack (t);
                   edit->getTransport().looping = false;
+                  addAndMakeVisible (head);
+                  head.setInterceptsMouseClicks (false, false);
+                  setOpaque (true);
+                  setBufferedToImage (true);
                   setSize (800, 400);
-                  startTimerHz (30);
+                  startTimerHz (60);
               }
-              float laneH() const     { return (getHeight() - top - ruler) / 4.0f; }
-              double laneW() const    { return getWidth() - side; }
-              double timeAt (float x) { return jmax (0.0, scroll + x / laneW() * view); }
-              float xOf (double t)    { return (float) ((t - scroll) / view * laneW()); }
-              double now()            { return edit->getTransport().getPosition().inSeconds(); }
-
+              int numTracks()           { return te::getAudioTracks (*edit).size(); }
+              double laneW() const      { return jmax (1, getWidth() - side); }
+              double now()              { return edit->getTransport().getPosition().inSeconds(); }
+              double timeAt (float x)   { return jmax (0.0, scrollX + x / laneW() * view); }
+              float xOf (double t)      { return (float) ((t - scrollX) / view * laneW()); }
+              Rectangle<int> button (int i) const
+              {
+                  const int x[] = { 4, 62, 140, 184, 228, 300, 366 };
+                  const int w[] = { 54, 74, 40, 40, 68, 62, 62 };
+                  return { x[i], 6, w[i], top - 12 };
+              }
+              void addTrack()
+              {
+                  edit->ensureNumberOfAudioTracks (numTracks() + 1);
+                  track = numTracks() - 1;
+                  repaint();
+              }
               void importAudio()
               {
                   chooser = std::make_unique<FileChooser> ("Escolha um audio", File(), "*.wav;*.ogg;*.flac;*.aif");
@@ -94,15 +110,27 @@ jobs:
                           { FileOutputStream out (tmp); out.writeFromInputStream (*in, -1); }
                           String ext;
                           double len = 0;
+                          std::vector<float> data;
                           if (std::unique_ptr<AudioFormatReader> r { formats.createReaderFor (std::make_unique<FileInputStream> (tmp)) })
                           {
                               len = r->lengthInSamples / r->sampleRate;
                               auto f = r->getFormatName();
                               ext = f.startsWith ("WAV") ? ".wav" : f.startsWith ("Ogg") ? ".ogg" : f.startsWith ("FLAC") ? ".flac" : ".aiff";
+                              int step = jmax (1, (int) (r->sampleRate / rate));
+                              AudioBuffer<float> buf ((int) jmax (1u, r->numChannels), step * 256);
+                              for (int64 p = 0; p < r->lengthInSamples; p += buf.getNumSamples())
+                              {
+                                  int n = (int) jmin ((int64) buf.getNumSamples(), r->lengthInSamples - p);
+                                  r->read (&buf, 0, n, p, true, true);
+                                  for (int s = 0; s < n; s += step)
+                                      data.push_back (jmin (1.0f, buf.getMagnitude (s, jmin (step, n - s))));
+                              }
                           }
                           if (len <= 0) { tmp.deleteFile(); return; }
                           auto file = dir.getNonexistentChildFile ("audio", ext);
                           tmp.moveFileTo (file);
+                          peaks[file.getFullPathName()] = std::move (data);
+                          if (track < 0) addTrack();
                           te::TimeRange range { te::TimePosition::fromSeconds (now()), te::TimeDuration::fromSeconds (len) };
                           te::getAudioTracks (*edit)[track]->insertWaveClip ("Audio " + String (++count), file, { range, {} }, false);
                           repaint();
@@ -110,15 +138,15 @@ jobs:
               }
               void mouseDown (const MouseEvent& e) override
               {
-                  dragging = false;
-                  dragScroll = scroll;
                   auto& tr = edit->getTransport();
+                  downScroll = scrollX; downView = view; downY = scrollY;
                   if (e.y < top)
                   {
-                      int b = e.x * 4 / getWidth();
-                      if (b == 0) { if (tr.isPlaying()) tr.stop (false, false); else tr.play (false); }
-                      else if (b == 1) importAudio();
-                      else if (b == 2 && selected != nullptr)
+                      auto hit = [&] (int i) { return button (i).contains (e.getPosition()); };
+                      if (hit (2)) tr.play (false);
+                      else if (hit (3)) { if (tr.isPlaying()) tr.stop (false, false); else tr.setPosition (te::TimePosition()); }
+                      else if (hit (4)) importAudio();
+                      else if (hit (5) && selected != nullptr)
                       {
                           auto r = selected->getPosition().time;
                           auto p = tr.getPosition();
@@ -126,97 +154,185 @@ jobs:
                               if (auto* ct = dynamic_cast<te::ClipTrack*> (selected->getTrack()))
                                   ct->splitClip (*selected, p);
                       }
-                      else if (b == 3 && selected != nullptr) { selected->removeFromParent(); selected = nullptr; }
+                      else if (hit (6))
+                      {
+                          if (selected != nullptr) { selected->removeFromParent(); selected = nullptr; }
+                          else if (track >= 0) { edit->deleteTrack (te::getAudioTracks (*edit)[track]); track = numTracks() - 1; }
+                      }
+                      repaint();
                       return;
                   }
-                  if (e.x >= laneW()) { if (e.y >= top + ruler) track = jlimit (0, 3, (int) ((e.y - top - ruler) / laneH())); return; }
-                  if (e.y < top + ruler) { tr.setPosition (te::TimePosition::fromSeconds (timeAt ((float) e.x))); return; }
-                  track = jlimit (0, 3, (int) ((e.y - top - ruler) / laneH()));
+                  if (e.y < top + ruler) { tr.setPosition (te::TimePosition::fromSeconds (timeAt ((float) e.x))); repaint(); return; }
+                  int row = (int) ((e.y - top - ruler + scrollY) / lane);
                   selected = nullptr;
-                  for (auto* c : te::getAudioTracks (*edit)[track]->getClips())
+                  if (row >= numTracks()) { if (row == numTracks() && e.x >= laneW()) addTrack(); repaint(); return; }
+                  track = row;
+                  auto* t = te::getAudioTracks (*edit)[row];
+                  if (e.x >= laneW())
                   {
-                      auto r = c->getPosition().time;
-                      auto t = timeAt ((float) e.x);
-                      if (t >= r.getStart().inSeconds() && t < r.getEnd().inSeconds())
+                      int x = e.x - (int) laneW(), y = (int) (e.y - top - ruler + scrollY) % lane;
+                      if (y > lane / 2)
                       {
-                          selected = c;
-                          dragStart = r.getStart().inSeconds();
+                          if (x < 50) t->setMute (! t->isMuted (false));
+                          else if (x < 100) t->setSolo (! t->isSolo (false));
                       }
                   }
+                  else for (auto* c : t->getClips())
+                  {
+                      auto r = c->getPosition().time;
+                      auto s = timeAt ((float) e.x);
+                      if (s >= r.getStart().inSeconds() && s < r.getEnd().inSeconds())
+                      {
+                          selected = c;
+                          downStart = r.getStart().inSeconds();
+                      }
+                  }
+                  repaint();
               }
               void mouseDrag (const MouseEvent& e) override
               {
-                  if (e.getMouseDownY() < top + ruler || e.getMouseDownX() >= laneW() || e.getDistanceFromDragStart() < 8) return;
-                  dragging = true;
-                  double delta = e.getDistanceFromDragStartX() / laneW() * view;
-                  if (selected != nullptr)
-                      selected->setStart (te::TimePosition::fromSeconds (jmax (0.0, dragStart + delta)), false, true);
+                  if (e.getDistanceFromDragStart() < 8 || e.getMouseDownY() < top || e.getMouseDownX() >= laneW()) return;
+                  double dx = e.getDistanceFromDragStartX() / laneW();
+                  if (e.getMouseDownY() < top + ruler)
+                  {
+                      view = jlimit (2.0, 240.0, downView * std::pow (2.0, -e.getDistanceFromDragStartY() / 80.0));
+                      scrollX = jmax (0.0, downScroll - dx * view);
+                  }
+                  else if (selected != nullptr)
+                      selected->setStart (te::TimePosition::fromSeconds (jmax (0.0, downStart + dx * view)), false, true);
                   else
-                      scroll = jmax (0.0, dragScroll - delta);
+                  {
+                      scrollX = jmax (0.0, downScroll - dx * view);
+                      scrollY = jlimit (0.0f, (float) jmax (0, (numTracks() + 2) * lane - (getHeight() - top - ruler)), downY - e.getDistanceFromDragStartY());
+                  }
+                  repaint();
+              }
+              void drawWave (Graphics& g, const std::vector<float>& data, Rectangle<float> r, double offset, double secsPerDp)
+              {
+                  auto area = r.getIntersection (g.getClipBounds().toFloat());
+                  if (data.empty() || area.getWidth() <= 0) return;
+                  std::vector<float> amp;
+                  for (float x = area.getX(); x <= area.getRight(); x += 0.5f)
+                  {
+                      auto a = (size_t) jmax (0.0, (offset + (x - r.getX()) * secsPerDp) * rate);
+                      auto b = a + (size_t) jmax (1.0, secsPerDp * 0.5 * rate);
+                      float m = 0;
+                      for (auto i = a; i < b && i < data.size(); ++i) m = jmax (m, data[i]);
+                      amp.push_back (jmax (0.3f, m * r.getHeight() * 0.48f));
+                  }
+                  Path p;
+                  float mid = r.getCentreY();
+                  p.startNewSubPath (area.getX(), mid - amp[0]);
+                  for (size_t i = 1; i < amp.size(); ++i) p.lineTo (area.getX() + i * 0.5f, mid - amp[i]);
+                  for (size_t i = amp.size(); i-- > 0;)    p.lineTo (area.getX() + i * 0.5f, mid + amp[i]);
+                  p.closeSubPath();
+                  g.fillPath (p);
               }
               void paint (Graphics& g) override
               {
-                  g.fillAll (Colour (0xff3a3a3a));
-                  const String menu[] = { edit->getTransport().isPlaying() ? "Parar" : "Tocar", "+ Audio", "Cortar", "Apagar" };
-                  const Colour colours[] = { Colour (0xff1feaff), Colour (0xff94a6ff), Colour (0xffffa529), Colour (0xfffff034) };
-                  g.setFont (14.0f);
-                  for (int i = 0; i < 4; ++i)
+                  const Colour chrome (0xff1c1c1c), box (0xff2e2e2e), orange (0xffffa52e);
+                  const Colour colours[] = { Colour (0xff6ee7ff), Colour (0xff97a8f8), Colour (0xffffed58), Colour (0xffff9fd0), Colour (0xff9ff07a) };
+                  auto& tr = edit->getTransport();
+                  g.fillAll (Colour (0xff3d3d3d));
+                  g.setFont (13.0f);
+                  g.setColour (chrome);
+                  g.fillRect (0, 0, getWidth(), top);
+                  const String labels[] = { "120.00", "", "", "", "Importar", "Cortar", "Apagar" };
+                  for (int i = 0; i < 7; ++i)
                   {
-                      Rectangle<int> r (i * getWidth() / 4, 0, getWidth() / 4, top);
-                      g.setColour (Colour (0xff222222));
-                      g.fillRect (r.reduced (3));
-                      g.setColour (Colours::white);
-                      g.drawText (menu[i], r, Justification::centred);
+                      auto r = button (i);
+                      g.setColour (box);
+                      g.fillRoundedRectangle (r.toFloat(), 3);
+                      g.setColour (Colour (0xffd8d8d8));
+                      g.drawText (labels[i], r, Justification::centred);
                   }
-                  for (int bar = (int) (scroll / 2); bar * 2.0 < scroll + view; ++bar)
+                  auto t = now();
+                  String pos;
+                  pos << (int) (t / 2) + 1 << ". " << (int) (t * 2) % 4 + 1 << ". " << (int) (t * 8) % 4 + 1;
+                  g.drawText (pos, button (1), Justification::centred);
+                  auto p = button (2).toFloat();
+                  Path tri;
+                  tri.addTriangle (p.getCentreX() - 5, p.getCentreY() - 7, p.getCentreX() - 5, p.getCentreY() + 7, p.getCentreX() + 7, p.getCentreY());
+                  g.setColour (tr.isPlaying() ? Colour (0xff5be55b) : Colour (0xffd8d8d8));
+                  g.fillPath (tri);
+                  g.setColour (Colour (0xffd8d8d8));
+                  g.fillRect (button (3).withSizeKeepingCentre (12, 12));
+                  if (g.getClipBounds().getBottom() <= top) return;
+
+                  double secs = view / laneW(), grid = 0.5;
+                  while (grid / secs < 24) grid *= 2;
+                  for (auto s = std::floor (scrollX / grid) * grid; s < scrollX + view; s += grid)
                   {
-                      float x = xOf (bar * 2.0);
+                      float x = xOf (s);
                       if (x < 0 || x >= laneW()) continue;
-                      g.setColour (Colours::grey);
-                      g.drawVerticalLine ((int) x, (float) top, (float) getHeight());
-                      g.drawText (String (bar + 1), (int) x + 3, top, 40, ruler, Justification::centredLeft);
-                  }
-                  auto tracks = te::getAudioTracks (*edit);
-                  for (int i = 0; i < 4; ++i)
-                  {
-                      float y = top + ruler + i * laneH();
+                      bool bar = std::fmod (s, 2.0) < 0.001;
+                      g.setColour (Colour (bar ? 0xff252525 : 0xff333333));
+                      g.fillRect (x, (float) top + (bar ? 4 : ruler), 1.0f, (float) getHeight());
+                      if (bar && std::fmod (s, grid > 2 ? grid : 2.0) < 0.001)
                       {
-                          Graphics::ScopedSaveState state (g);
-                          g.reduceClipRegion (0, (int) y, (int) laneW(), (int) laneH());
-                          for (auto* c : tracks[i]->getClips())
-                          {
-                              auto pos = c->getPosition();
-                              auto start = pos.time.getStart().inSeconds(), len = pos.time.getLength().inSeconds();
-                              Rectangle<float> r (xOf (start), y + 1, (float) (len / view * laneW()), laneH() - 2);
-                              g.setColour (colours[i]);
-                              g.fillRect (r);
-                              g.setColour (c == selected.get() ? Colours::white : Colours::black);
-                              g.drawRect (r, c == selected.get() ? 3.0f : 1.0f);
-                              g.setColour (Colours::black);
-                              g.drawText (c->getName(), r.withHeight (18).reduced (4, 0), Justification::centredLeft);
-                              auto file = c->getSourceFileReference().getFile();
-                              auto& th = thumbs[file.getFullPathName()];
-                              if (th == nullptr)
-                              {
-                                  th = std::make_unique<AudioThumbnail> (256, formats, cache);
-                                  th->setSource (new FileInputSource (file));
-                              }
-                              auto offset = pos.offset.inSeconds();
-                              th->drawChannels (g, r.withTrimmedTop (18).toNearestInt(), offset, offset + len, 1.0f);
-                          }
+                          g.setColour (Colour (0xffbbbbbb));
+                          g.drawText (String ((int) (s / 2) + 1), (int) x + 4, top, 36, ruler, Justification::centredLeft);
                       }
-                      g.setColour (Colours::black);
-                      g.drawHorizontalLine ((int) y, 0.0f, (float) getWidth());
-                      g.setColour (colours[i].withAlpha (i == track ? 1.0f : 0.5f));
-                      g.fillRect (Rectangle<float> ((float) laneW(), y + 1, (float) side, laneH() - 2));
-                      g.setColour (Colours::black);
-                      g.drawText (String (i + 1) + " Audio", Rectangle<float> ((float) laneW(), y, (float) side, laneH()), Justification::centred);
                   }
-                  float px = xOf (now());
+                  g.saveState();
+                  g.reduceClipRegion (0, top + ruler, getWidth(), getHeight() - top - ruler);
+                  auto tracks = te::getAudioTracks (*edit);
+                  float y = top + ruler - scrollY;
+                  for (int i = 0; i < tracks.size(); ++i, y += lane)
+                  {
+                      auto colour = colours[i % 5];
+                      for (auto* c : tracks[i]->getClips())
+                      {
+                          auto cp = c->getPosition();
+                          Rectangle<float> r (xOf (cp.time.getStart().inSeconds()), y, (float) (cp.time.getLength().inSeconds() / secs), lane - 1.0f);
+                          if (r.getRight() < 0 || r.getX() > laneW()) continue;
+                          g.setColour (colour);
+                          g.fillRect (r);
+                          g.setColour (c == selected.get() ? Colours::white : colour.darker (0.25f));
+                          g.fillRect (r.withHeight (16));
+                          g.setColour (Colour (0xff101c20));
+                          g.drawText (c->getName(), r.withHeight (16).reduced (4, 0), Justification::centredLeft);
+                          drawWave (g, peaks[c->getSourceFileReference().getFile().getFullPathName()], r.withTrimmedTop (17), cp.offset.inSeconds(), secs);
+                          g.drawRect (r, 1.0f);
+                      }
+                      float x = (float) laneW();
+                      g.setColour (chrome);
+                      g.fillRect (x, y, (float) side, (float) lane);
+                      g.fillRect (0.0f, y + lane - 1, x, 1.0f);
+                      g.setColour (i == track ? colour : colour.darker (0.35f));
+                      g.fillRect (x + 2, y + 2, side - 4.0f, lane / 2.0f - 3);
+                      g.setColour (Colours::black);
+                      g.drawText (String (i + 1) + " Audio", Rectangle<float> (x + 8, y + 2, side - 10.0f, lane / 2.0f - 3), Justification::centredLeft);
+                      Rectangle<float> on (x + 4, y + lane / 2.0f + 4, 42, lane / 2.0f - 10), solo = on.translated (50, 0);
+                      g.setColour (tracks[i]->isMuted (false) ? box : orange);
+                      g.fillRect (on);
+                      g.setColour (tracks[i]->isSolo (false) ? Colour (0xff3aa0ff) : box);
+                      g.fillRect (solo);
+                      g.setColour (tracks[i]->isMuted (false) ? Colours::grey : Colours::black);
+                      g.drawText (String (i + 1), on, Justification::centred);
+                      g.setColour (Colours::white);
+                      g.drawText ("S", solo, Justification::centred);
+                  }
+                  g.setColour (box);
+                  g.fillRect ((float) laneW() + 2, y + 4, side - 4.0f, 34.0f);
                   g.setColour (Colours::white);
-                  if (px >= 0 && px < laneW()) g.fillRect (px, (float) top, 2.0f, (float) (getHeight() - top));
+                  g.drawText ("+ Faixa", Rectangle<float> ((float) laneW(), y + 4, (float) side, 34), Justification::centred);
+                  if (tracks.isEmpty())
+                  {
+                      g.setColour (Colours::grey);
+                      g.drawText (CharPointer_UTF8 ("Toque em + Faixa ou Importar"), 0, top + ruler, (int) laneW(), getHeight() - top - ruler, Justification::centred);
+                  }
+                  g.restoreState();
               }
-              void timerCallback() override { repaint(); }
+              void timerCallback() override
+              {
+                  float x = xOf (now());
+                  head.setVisible (x >= 0 && x < laneW());
+                  head.setBounds ((int) x, top, 2, getHeight() - top);
+                  if (edit->getTransport().isPlaying() || wasPlaying) repaint (button (1).getUnion (button (2)));
+                  wasPlaying = edit->getTransport().isPlaying();
+              }
+              bool wasPlaying = false;
           };
 
           struct App : JUCEApplication
@@ -267,7 +383,7 @@ jobs:
           cmake -S te/modules/juce -B jb -DJUCE_BUILD_EXTRAS=ON -DCMAKE_BUILD_TYPE=Release
           cmake --build jb --target Projucer -j4
           python3 make_jucer.py
-          sed -i 's/isDebug="1"/& androidArchitectures="arm64-v8a"/' MiniDAW.jucer
+          sed -i 's/isDebug="1"/& androidArchitectures="arm64-v8a" optimisation="3"/' MiniDAW.jucer
           xvfb-run -a "$(find jb -type f -name Projucer -executable | head -1)" --resave MiniDAW.jucer
           echo "GRADLE_V=$(grep -oP 'gradle-\K[0-9.]+(?=-)' Builds/Android/gradle/wrapper/gradle-wrapper.properties)" >> "$GITHUB_ENV"
 
