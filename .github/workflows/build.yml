@@ -249,7 +249,9 @@ jobs:
           git diff --cached --quiet || (git commit -m "Descompacta o código" && git push)
 
       - name: Baixar Tracktion Engine e JUCE
-        run: git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/Tracktion/tracktion_engine.git te
+        run: |
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/Tracktion/tracktion_engine.git te
 
       - uses: actions/setup-java@v4
         with:
